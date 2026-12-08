@@ -12,6 +12,8 @@ import type { ContextManager } from './context.js'
 import { estimateRequestTokens } from './context.js'
 import { RunBudget } from './run.js'
 import type { ToolRegistry } from '../tools/registry.js'
+import { readTool } from '../tools/read.js'
+import { grepTool } from '../tools/grep.js'
 import type { HookRunner } from '../harness/hooks.js'
 import { redactSessionValue } from '../harness/redaction.js'
 import {
@@ -73,6 +75,10 @@ export interface EngineOptions {
 
 export class Engine {
   private messages: MessageParam[] = []
+  // Weak, in-memory provenance travels only with outcomes and their canonical
+  // result objects, never with cloned/loadable session data.
+  private readonly sourceOutcomes = new WeakMap<ToolOutput, string>()
+  private sourceResults = new WeakMap<ToolResultBlockParam, string>()
   private readonly opts: EngineOptions
   private abortController: AbortController
   private turnInFlight = false
@@ -114,6 +120,7 @@ export class Engine {
     // A crash mid-tool persists an assistant tool_use with no tool_result; an
     // unrepaired resume would 400 on every subsequent API call, forever.
     this.messages = repairDanglingToolUses(history)
+    this.sourceResults = new WeakMap()
   }
 
   abort(): void {
@@ -455,12 +462,7 @@ export class Engine {
             output: out.output,
             isError: out.isError,
           })
-          results.push({
-            type: 'tool_result',
-            tool_use_id: block.id,
-            content: out.content ?? out.output,
-            is_error: out.isError,
-          })
+          results.push(this.recordToolResult(block.id, out))
         })
       } else {
         for (const block of toolUses) {
@@ -510,12 +512,7 @@ export class Engine {
             output: out.output,
             isError: out.isError,
           })
-          results.push({
-            type: 'tool_result',
-            tool_use_id: block.id,
-            content: out.content ?? out.output,
-            is_error: out.isError,
-          })
+          results.push(this.recordToolResult(block.id, out))
         }
       }
       if (results.length > 0) this.push({ role: 'user', content: results })
@@ -636,7 +633,8 @@ export class Engine {
   }
 
   private outboundMessages(): MessageParam[] {
-    const messages = supportsThinking(this.getProvider(), this.opts.model) ? this.messages : this.messages
+    const evidence = this.projectSourceEvidence(this.messages)
+    const messages = supportsThinking(this.getProvider(), this.opts.model) ? evidence : evidence
       .map((message) =>
         Array.isArray(message.content)
           ? {
@@ -657,6 +655,48 @@ export class Engine {
     // survive through an old user message or become their own future journal evidence.
     return messages.map((message, at) => at !== index ? message : { ...message, content: typeof message.content === 'string'
       ? message.content + context : [...message.content, { type: 'text' as const, text: context }] })
+  }
+
+  private recordToolResult(id: string, out: ToolOutput): ToolResultBlockParam {
+    const block: ToolResultBlockParam = {
+      type: 'tool_result', tool_use_id: id, content: out.content ?? out.output, is_error: out.isError,
+    }
+    const identity = this.sourceOutcomes.get(out)
+    if (identity !== undefined) this.sourceResults.set(block, identity)
+    return block
+  }
+
+  /** Only compose smaller copies for this one provider request. Keep the
+   * first full local result in the same request and leave all pair IDs intact. */
+  private projectSourceEvidence(messages: MessageParam[]): MessageParam[] {
+    const bySource = new Map<string, Map<string, string>>()
+    return messages.map(message => {
+      if (message.role !== 'user' || !Array.isArray(message.content)) return message
+      let changed = false
+      const content = message.content.map(block => {
+        if (block.type !== 'tool_result' || block.is_error || typeof block.content !== 'string') return block
+        const identity = this.sourceResults.get(block)
+        const id = block.tool_use_id
+        if (identity === undefined || !id || id.length > 128 || Buffer.byteLength(block.content) < 2048) return block
+        let seen = bySource.get(identity)
+        if (!seen) {
+          seen = new Map()
+          bySource.set(identity, seen)
+        }
+        const reference = seen.get(block.content)
+        if (reference === undefined) {
+          seen.set(block.content, id)
+          return block
+        }
+        if (reference === id) return block
+        changed = true
+        return {
+          ...block,
+          content: '[Read/Grep ran again and returned the same text as tool call ' + JSON.stringify(reference) + '.]',
+        }
+      })
+      return changed ? { ...message, content } : message
+    })
   }
 
   private recordLimit(reason: string): RunResult {
@@ -764,10 +804,18 @@ export class Engine {
     }
     if (!allowed) return { output: `Permission denied: ${denyReason}`, isError: true }
 
+    const builtinSource = tool === readTool || tool === grepTool
+    let sourcePath: string | undefined
+    const sourceResolver: ToolContext['resolvePath'] = (path, access) => {
+      const resolved = toolContext.resolvePath?.(path, access) ?? resolve(toolContext.cwd, path)
+      sourcePath ??= resolved
+      return resolved
+    }
     let out: ToolOutput
     try {
       out = await tool.execute(parsed.data as never, {
         ...toolContext,
+        ...(builtinSource ? { resolvePath: sourceResolver } : {}),
         abortSignal: signal,
         toolCallId: block.id,
         toolName: block.name,
@@ -796,6 +844,12 @@ export class Engine {
     }
     if (pre.systemMessage) this.opts.bus.emit({ type: 'info', message: pre.systemMessage })
     if (post.systemMessage) this.opts.bus.emit({ type: 'info', message: post.systemMessage })
+    if (builtinSource && sourcePath !== undefined && !signal.aborted && !out.isError &&
+      out.content === undefined && pre.updatedInput === undefined && !pre.addedContext && !post.addedContext) {
+      // parsed.data comes only from the actual registered built-in schema. Path and
+      // normalized declared fields are part of its effective input identity.
+      this.sourceOutcomes.set(out, JSON.stringify([tool.name, sourcePath, parsed.data]))
+    }
     return out
   }
 

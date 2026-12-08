@@ -310,7 +310,8 @@ function makeShellTool(spec: ShellSpec): ToolDefinition<ShellInputT> {
     name: spec.name,
     description:
       `Execute a command via ${spec.name}. Host commands are OS-sandboxed in read-only/workspace-write ` +
-      'modes and network-isolated. Output streams as tool progress. Background work is run-owned, capped, and cleaned up on exit.',
+      'modes and network-isolated. Use Read or Grep for straightforward source inspection; use shell when command behavior is needed. ' +
+      'Output streams as tool progress. Background work is run-owned, capped, and cleaned up on exit.',
     schema: ShellInput,
     readOnly: false,
     async execute(input, ctx) {
