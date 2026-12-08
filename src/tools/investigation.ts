@@ -5,6 +5,7 @@ import { zodToJsonSchema } from '../engine/loop.js'
 import { redactSessionValue } from '../harness/redaction.js'
 import { ProtectedPaths } from '../harness/protected-paths.js'
 import { readTool } from './read.js'
+import { resolveToolPath } from './files.js'
 import { InvestigationLedger } from '../investigation/ledger.js'
 import { captureRevision, digest, sourcePath, readSource } from '../investigation/source.js'
 import { InvestigationInput, type InvestigationSnapshot, type InvestigationReport, type Observation } from '../investigation/types.js'
@@ -15,6 +16,47 @@ const LIMITATIONS = [
   'No unit, runtime, external, graph, or binary provider is implemented. Hashes establish integrity, not truth.',
   'Scope covers declared files only. Matching names, comments, and strings do not establish reachability or causality.',
 ]
+
+// Follow bounded Read pages for an eligible observation instead of mistaking a
+// provider-facing display limit for a limit on verified source-text evidence.
+async function readObservation(ctx: ToolContext, path: string, firstLine: number, lines: string[], expectedHash: string): Promise<string | undefined> {
+  const absolute = resolveToolPath(ctx, path, 'read')
+  const fileReadHashes = new Map<string, string>()
+  const readContext = { ...ctx, fileReadHashes, fileReadRegistry: new Set<string>() }
+  if (lines.length === 0) return undefined
+  let offset = firstLine
+  let column: number | undefined
+  const lastLine = firstLine + lines.length - 1
+  const seen = new Map<number, string>()
+  for (let pages = 0; pages < 16; pages++) {
+    fileReadHashes.clear()
+    const out = await readTool.execute({ file_path: path, offset,
+      limit: column === undefined ? Math.max(1, lastLine - offset + 1) : 1, column }, readContext)
+    if (out.isError) throw new Error(out.output)
+    if (fileReadHashes.get(absolute) !== expectedHash) return undefined
+    for (const [, number, fragment] of out.output.matchAll(/^ *(\d+)\t([^\n]*)$/gm)) {
+      const line = Number(number)
+      if (line < offset || line > lastLine) return undefined
+      seen.set(line, (seen.get(line) ?? '') + fragment)
+    }
+    const continuation = /(?:^|\n)\(truncated: next offset=(\d+)(?: column=(\d+))?\)$/.exec(out.output)
+    if (!continuation?.[2] && lines.every((line, index) => seen.get(firstLine + index) === line)) return absolute
+    if (continuation) {
+      const next = Number(continuation[1])
+      const nextColumn = continuation[2] ? Number(continuation[2]) : undefined
+      if (next < offset || next > lastLine ||
+        (next === offset && (nextColumn === undefined || nextColumn <= (column ?? 1)))) return undefined
+      offset = next
+      column = nextColumn
+    } else if (column !== undefined && seen.has(offset) && offset < lastLine) {
+      offset++
+      column = undefined
+    } else {
+      return undefined
+    }
+  }
+  return undefined
+}
 
 async function verificationFor(snapshot: InvestigationSnapshot, ctx: ToolContext) {
   const paths = snapshot.target.revision.files.map(f => f.path)
@@ -136,24 +178,26 @@ export function makeInvestigationTool(protectedPaths = ProtectedPaths.defaults()
             const limit = input.limit ?? 200
             const bytes = await readSource(ctx, file.path)
             if (createHash('sha256').update(bytes).digest('hex') !== source.hash) throw new Error('Source changed before the observation')
-            const out = await readTool.execute({ file_path: file.path, offset: firstLine, limit }, ctx)
-            if (out.isError) throw new Error(out.output)
             const lines = bytes.toString('utf8').split(/\r?\n/)
             if (lines.at(-1) === '') lines.pop()
             const selected = lines.slice(firstLine - 1, firstLine - 1 + limit)
             const text = selected.join('\n')
             const redacted = redactSessionValue(text) as string
-            const rendered = [...out.output.matchAll(/^\s*\d+\t(.*)$/gm)].map(match => match[1]!).join('\n')
+            const observed = text.length <= 20_000 ? await readObservation(ctx, file.path, firstLine, selected, source.hash) : undefined
             const after = await captureRevision(ctx, revision.files.map(f => f.path))
             if (after.id !== revision.id) throw new Error('Source changed during the observation; no evidence retained')
+            if (observed) {
+              ctx.fileReadHashes?.set(observed, source.hash)
+              ctx.fileReadRegistry.add(observed)
+            }
             const identity = { sourceRevision: revision.id, path: file.path, firstLine, limit, textHash: digest(text), tool: 'Read/1' }
             observation = {
               id: digest(identity), kind: 'observed', sourceRevision: revision.id, tool: { name: 'Read', version: '1' },
               runId: ctx.runId ?? 'local', toolCallId: ctx.toolCallId ?? 'local',
               location: { path: file.path, firstLine, lastLine: selected.length ? firstLine + selected.length - 1 : 0, fileHash: source.hash },
-              text: redacted.slice(0, 20_000), usable: selected.length > 0 && text.length <= 20_000 && rendered === text && redacted === text,
+              text: redacted.slice(0, 20_000), usable: selected.length > 0 && observed !== undefined && redacted === text,
               parents: [], independentIds: [digest({ sourceRevision: revision.id, fileHash: source.hash })],
-              limitations: ['Static source selection only; no execution or reachability proof', ...(rendered !== text || text.length > 20_000 ? ['Source selection was truncated or incomplete'] : []), ...(redacted !== text ? ['Source selection was redacted'] : []), ...(!selected.length ? ['Selected range is empty'] : [])],
+              limitations: ['Static source selection only; no execution or reachability proof', ...(!observed ? ['Source selection was truncated or incomplete'] : []), ...(redacted !== text ? ['Source selection was redacted'] : []), ...(!selected.length ? ['Selected range is empty'] : [])],
             }
           } else {
             if (current.version !== input.expectedVersion) throw new Error('Stale ledger version; reread result before updating')

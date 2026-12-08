@@ -22,3 +22,8 @@ Regression coverage observes real streams and checks closure before tool complet
 with and without the hash guard, plus cancellation and directory-read failure. This
 fix addresses the concrete CI race rather than hiding it with fixture deletion retries.
 No unrelated cleanup or system file changes are included.
+
+**Current implementation:** [Bounded tool evidence](../architecture/bounded-tool-evidence.md)
+describes how Read replaced the historical two-stream path with one opened snapshot.
+Handle closure remains required before publishing the stable edit fingerprint or
+returning; descriptor tests cover both guarded and unguarded Reads.

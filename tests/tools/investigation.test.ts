@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { makeInvestigationTool } from '../../src/tools/investigation.js'
+import { readTool } from '../../src/tools/read.js'
 import { InvestigationInput, type InvestigationReport, type InvestigationDraft } from '../../src/investigation/types.js'
 import { makeCtx } from '../helpers/tool-ctx.js'
 import { toolInputSchema } from '../../src/engine/loop.js'
@@ -295,6 +296,41 @@ describe('bounded source investigation', () => {
     const changedPrediction = structuredClone(result)
     changedPrediction.tests[1]!.contains = 'return 999'
     expect((await tool.execute({ op: 'submit', id: read.id, expectedVersion: recorded.version, result: changedPrediction }, ctx)).isError).toBe(true)
+  })
+
+  it('observes an eligible source line across bounded Read pages without dropping the next line', async () => {
+    const first = 'a'.repeat(13_000) + ' return 20'
+    const second = 'a decisive next line'
+    writeFileSync(join(root, 'feature.ts'), first + '\n' + second + '\n')
+    const started = await call({ op: 'start', question: 'Check exact source', files: ['feature.ts'] })
+    const read = await call({ op: 'read', id: started.id, file_path: 'feature.ts', limit: 2 })
+    expect(read.observations[0]).toMatchObject({ usable: true, text: first + '\n' + second,
+      location: { firstLine: 1, lastLine: 2 } })
+  })
+
+  it('rejects a matching partial line from a transiently different revision', async () => {
+    const path = join(root, 'feature.ts')
+    const expected = 'a'.repeat(12_153)
+    writeFileSync(path, expected + '\n')
+    const started = await call({ op: 'start', question: 'Check the original source', files: ['feature.ts'] })
+    const readReal = readTool.execute
+    const readChanged = vi.spyOn(readTool, 'execute').mockImplementationOnce(async (input, context) => {
+      writeFileSync(path, expected + 'b\n')
+      try {
+        const out = await readReal(input, context)
+        expect(out.output).toContain('next offset=1 column=12154')
+        return out
+      } finally {
+        writeFileSync(path, expected + '\n')
+      }
+    })
+    try {
+      const read = await call({ op: 'read', id: started.id, file_path: 'feature.ts', limit: 1 })
+      expect(read.observations[0]?.usable).toBe(false)
+      expect(ctx.fileReadRegistry.has(path)).toBe(false)
+    } finally {
+      readChanged.mockRestore()
+    }
   })
 
   it('keeps invalid UTF-8, binary, oversized, and truncated source explicitly unsupported or unknown', async () => {
